@@ -44,8 +44,13 @@ Flags go **after** the subcommand: `effigy goto --profile real <url>`, not
 
 **Always use `--profile real`** for anything behind a login. The bare `default` profile
 is an uncloned stranger and lands on sign-in pages. If a page shows logged-out under
-`real`, run `effigy status` and check the clone's age before assuming a bug; a stale
-snapshot looks exactly like a broken tool (`effigy clone --force` refreshes it).
+`real`, run `effigy status` before assuming a bug: it reports the clone's age and
+whether the browser kept the cloned cookies. A stale snapshot looks exactly like a
+broken tool (`effigy down`, `effigy clone --force`, `effigy up` refreshes it).
+`effigy check <url> --profile real` exits 2 when a page looks signed out; run it before
+a flow that depends on the session. If one site stays signed out after a fresh clone,
+it binds sessions to the original browser: `effigy hand <url>` and ask the user to
+sign in there once.
 
 ```
 effigy up --profile real                          # idempotent; safe if another session did it
@@ -56,6 +61,8 @@ effigy click --profile real "Exact button text"   # or --selector CSS; --accept-
 effigy type --profile real --selector 'input[placeholder="Search"]' "query" [--enter]
 effigy eval --profile real "(()=>{ ... return x })()"
 effigy press --profile real Escape | wait 1500 | console --n 20 | net --n 20
+effigy check --profile real <url> [--expect-selector SEL | --reject-text "Sign in"]   # exit 2 = signed out
+effigy leases --profile real [--prune]            # who holds which tab; --prune drops stale ones
 effigy release --profile real                     # give back only your tab when done
 ```
 
@@ -88,7 +95,8 @@ effigy release --profile real                     # give back only your tab when
 ## Rules (enforced or expected)
 
 - **Never `effigy down --force` on a shared profile.** Other sessions hold tabs there.
-  `release` gives back only yours; plain `down` refuses while others hold leases.
+  `release` gives back only yours; plain `down` refuses only while another session has
+  an open, recently used tab, and stale leases from ended sessions never block it.
 - **Never click or type into `chrome-extension://` pages.** The tool refuses; wallet
   popups are the human's. Reading them (`shot --tab N`, `text --tab N`) is fine.
 - **Do not print cookie values, tokens, passwords, or authenticated page content**

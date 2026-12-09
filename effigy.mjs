@@ -34,6 +34,8 @@
  *   effigy up [--profile NAME] [--port N] [--channel chrome] [--no-rabby]
  *   effigy setup                       one-time: opens Rabby + prints checklist
  *   effigy status | tabs | down
+ *   effigy leases [--prune]            who holds which tab; --prune drops dead ones
+ *   effigy check <url> [--expect-selector SEL] [--reject-text T]   exit 2 if signed out
  *   effigy goto <url> [--new] [--wait-for SEL] [--tab N]
  *   effigy shot <out.png> [--full] [--tab N]
  *   effigy text [--selector SEL] [--tab N]
@@ -55,6 +57,14 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import {
+  CLONE_DISABLE_SWITCH,
+  HAND_DISABLE_SWITCH,
+  PLAYWRIGHT_DISABLE_SWITCH,
+  carryVerdict,
+  daysSince,
+} from "./lib/clone-key.mjs";
+import { LEASE_TTL_MS, classifyLeases, idleLabel } from "./lib/leases.mjs";
 
 // Optional Native Messaging transport. The existing launcher/profile path stays untouched.
 if (process.argv[2] === "assist") {
@@ -89,7 +99,7 @@ const positional = () => {
   }
   return out;
 };
-const VALUED_FLAGS = new Set(["profile", "port", "channel", "tab", "selector", "wait-for", "n", "timeout", "as", "window-size", "browser", "from", "to", "dialog-text"]);
+const VALUED_FLAGS = new Set(["profile", "port", "channel", "tab", "selector", "wait-for", "n", "timeout", "as", "window-size", "browser", "from", "to", "dialog-text", "host", "expect-selector", "reject-text"]);
 
 /**
  * Who is asking. You may run many agent sessions at once, and any of them may
@@ -216,7 +226,7 @@ const hungMessage = (state) =>
 /** Resolve a live daemon, or exit with instructions. */
 const requireLive = async () => {
   const state = readState();
-  if (!state) die(`effigy: no daemon for profile "${PROFILE}". Start one: effigy up`);
+  if (!state) die(`effigy: no daemon for profile "${PROFILE}". Start one: effigy up${await alsoUp("\n        ")}`);
   const { info, hung } = await probe(state);
   if (hung) die(hungMessage(state));
   if (!info) {
@@ -227,6 +237,48 @@ const requireLive = async () => {
     );
   }
   return { state, info };
+};
+
+/**
+ * Profiles other than this one with a window up right now. A bare `effigy status`
+ * answers for "default"; when that is down while "real" is up, "down" is true and
+ * reads as "effigy is down". Every such answer names what is up instead.
+ */
+const otherLiveProfiles = async () => {
+  let files = [];
+  try {
+    files = fs.readdirSync(path.join(ROOT, "state")).filter((f) => f.endsWith(".json") && !f.endsWith(".hand.json"));
+  } catch {
+    return [];
+  }
+  const out = [];
+  for (const f of files) {
+    const name = f.replace(/\.json$/, "");
+    if (name === PROFILE) continue;
+    try {
+      const s = JSON.parse(fs.readFileSync(path.join(ROOT, "state", f), "utf8"));
+      if (!s?.port || !(await cdpAlive(s.port, 400))) continue;
+      let leases = 0;
+      try {
+        leases = fs.readdirSync(path.join(ROOT, "state", `${name}.leases`)).filter((x) => x.endsWith(".json")).length;
+      } catch {
+        /* no leases dir yet */
+      }
+      out.push({ name, port: s.port, leases });
+    } catch {
+      /* unreadable state is not a live window */
+    }
+  }
+  return out;
+};
+const alsoUp = async (lead = "\n") => {
+  const others = await otherLiveProfiles();
+  if (!others.length) return "";
+  return (
+    lead +
+    `also up: ${others.map((o) => `${o.name} (port ${o.port}, ${o.leases} lease${o.leases === 1 ? "" : "s"})`).join(", ")}` +
+    `. Add --profile ${others[0].name}`
+  );
 };
 
 // ------------------------------------------------------------------ up: boot
@@ -301,6 +353,53 @@ const BROWSERS = {
 const readCloneMarker = (profileDir) => {
   try {
     return JSON.parse(fs.readFileSync(path.join(profileDir, ".effigy-clone.json"), "utf8"));
+  } catch {
+    return null;
+  }
+};
+
+const writeCloneMarker = (profileDir, marker) =>
+  fs.writeFileSync(path.join(profileDir, ".effigy-clone.json"), JSON.stringify(marker, null, 2));
+
+/**
+ * A clone is a snapshot; a window left up for a week is still showing last week's
+ * sessions. Past this age `up` and `status` say so.
+ */
+const CLONE_STALE_DAYS = Number(process.env.EFFIGY_CLONE_STALE_DAYS || 7);
+const cloneAgeNote = (marker) => {
+  const days = daysSince(marker?.at);
+  if (days === null || days < CLONE_STALE_DAYS) return "";
+  return `clone is ${days}d old; sessions in it may have aged out. Re-take: effigy down && effigy clone --force --to ${PROFILE}`;
+};
+
+/** What `up` and `status` say when the first boot of a clone lost its cookies. */
+const carryWarning = (marker) => {
+  const c = marker?.carried;
+  if (!c || c.ok !== false) return "";
+  return (
+    `warning: this clone lost its sessions on first boot: ${c.live} of ${c.expected} cookies survived.\n` +
+    `         The browser could not decrypt the copied cookies (a browser update changed how they are\n` +
+    `         keyed; see "Cookies that do not survive a clone" in the README). Sign in inside this\n` +
+    `         profile instead: effigy hand <url> --profile ${PROFILE}`
+  );
+};
+
+/**
+ * Cookie rows in a Chrome cookie DB, and how many of those should still be there
+ * after a restart (persistent and unexpired). Counts only; values are never read.
+ */
+const cookieRowCounts = async (db) => {
+  const { execFileSync } = await import("node:child_process");
+  // Chrome stores times as microseconds since 1601-01-01.
+  const nowChrome = (Date.now() + 11_644_473_600_000) * 1000;
+  try {
+    const out = execFileSync(
+      "/usr/bin/sqlite3",
+      [`file:${db}?mode=ro`, `select count(*), coalesce(sum(is_persistent = 1 and expires_utc > ${nowChrome}), 0) from cookies`],
+      { encoding: "utf8", timeout: 15_000, stdio: ["ignore", "pipe", "ignore"] },
+    );
+    const [rows, expected] = out.trim().split("|").map(Number);
+    return Number.isFinite(rows) ? { rows, expected } : null;
   } catch {
     return null;
   }
@@ -410,6 +509,7 @@ const up = async () => {
     const { info, hung } = await probe(existing);
     if (info) {
       console.log(`already up: profile=${PROFILE} port=${existing.port} pid=${existing.pid}`);
+      cloneNotes();
       return;
     }
     // A second Chrome on a locked user-data-dir would crash; report instead.
@@ -429,6 +529,7 @@ const up = async () => {
       const s = readState();
       if (s?.port && (await cdpAlive(s.port))) {
         console.log(`already up: profile=${PROFILE} port=${s.port} pid=${s.pid} (booted by another session)`);
+        cloneNotes();
         return;
       }
       await sleep(250);
@@ -475,12 +576,22 @@ const up = async () => {
       if (s.cloned) console.log(`cloned profile: real ${BROWSERS[readCloneMarker(paths.profile)?.browser || "chrome"]?.label ?? "Chrome"} binary, your own extensions and sessions`);
       else if (s.rabby) console.log(`rabby: loaded from ${s.rabby}`);
       else console.log("rabby: not loaded (no Rabby found in Chrome, or --no-rabby)");
+      cloneNotes();
       return;
     }
     await sleep(250);
   }
   die(`effigy: daemon did not come up in 45s. Log: ${logFile("daemon.log")}`);
 };
+/** After `up`: what the caller should know about the clone behind this window. */
+const cloneNotes = () => {
+  const marker = readCloneMarker(paths.profile);
+  if (!marker) return;
+  const c = marker.carried;
+  if (c?.judged && c.ok) console.log(`sessions: kept. ${c.live} cookies live after the first boot (${c.expected} unexpired were copied)`);
+  for (const note of [carryWarning(marker), cloneAgeNote(marker)]) if (note) console.log(note);
+};
+
 /** Flags that must survive the re-spawn into the daemon process. */
 const passthrough = () =>
   ["channel", "window-size"].flatMap((f) => (flag(f) ? [`--${f}`, flag(f)] : [])).concat(has("no-rabby") ? ["--no-rabby"] : []);
@@ -512,6 +623,10 @@ const daemon = async () => {
   // Loading Rabby *without* --disable-extensions-except so that anything you
   // install from the Web Store into this profile keeps working too.
   if (rabby) args.push(`--load-extension=${rabby}`);
+  // A clone's cookies only decrypt outside their original user-data-dir with this
+  // protection off; see lib/clone-key.mjs. Replaces Playwright's own switch, which
+  // is stripped below, because Chrome honours only the last --disable-features.
+  if (cloned) args.push(CLONE_DISABLE_SWITCH);
 
   const context = await chromium.launchPersistentContext(paths.profile, {
     headless: false,
@@ -543,9 +658,26 @@ const daemon = async () => {
       // and Chrome's response to cookies it cannot decrypt is to DELETE them. A clone
       // launched with it comes up looking fine and silently loses every session on
       // first run — 3701 cookies down to 8, which is how this was found.
-      ...(cloned ? ["--use-mock-keychain"] : []),
+      ...(cloned ? ["--use-mock-keychain", PLAYWRIGHT_DISABLE_SWITCH] : []),
     ],
   });
+
+  // A new browser means new target ids: every lease from the last window points
+  // at a tab that no longer exists.
+  fs.rmSync(paths.leases, { recursive: true, force: true });
+
+  // First boot of a clone: count what survived, once, and keep the answer in the
+  // marker. A browser that discards the copied cookies otherwise looks healthy.
+  if (cloned && marker.cookies && !marker.carried) {
+    try {
+      const live = (await context.cookies()).length;
+      const verdict = carryVerdict({ expected: marker.cookies.expected, live });
+      writeCloneMarker(paths.profile, { ...marker, carried: { ...verdict, live, at: new Date().toISOString() } });
+      console.log(`[daemon] clone carry check: ${live} live of ${marker.cookies.expected} expected${verdict.ok ? "" : " (LOST)"}`);
+    } catch (e) {
+      console.log(`[daemon] clone carry check skipped: ${e.message}`);
+    }
+  }
 
   wireLogging(context);
   if (cloned) repairExtensionWorkers(context).catch((e) => console.log(`[daemon] worker repair skipped: ${e.message}`));
@@ -822,6 +954,34 @@ const targetIdOf = async (context, page) => {
     await cdp.detach().catch(() => {});
   }
 };
+/** Target ids of every open tab, fetched once (one CDP round trip per tab). */
+const liveTargetIds = async (context) => {
+  const ids = await Promise.all(
+    context
+      .pages()
+      .filter((p) => !p.isClosed())
+      .map((p) => targetIdOf(context, p).catch(() => null)),
+  );
+  return new Set(ids.filter(Boolean));
+};
+const LEASE_TTL = process.env.EFFIGY_LEASE_TTL_HOURS ? Number(process.env.EFFIGY_LEASE_TTL_HOURS) * 3_600_000 : LEASE_TTL_MS;
+
+/**
+ * Every lease on this profile, judged (see lib/leases.mjs). With no live window
+ * there are no tabs, so every other session's lease is `gone`.
+ */
+const judgedLeases = async () => {
+  const rows = allLeases();
+  if (!rows.length) return [];
+  const state = readState();
+  let ids = new Set();
+  if (state && (await probe(state)).info) await withContext(async (context) => void (ids = await liveTargetIds(context)));
+  return classifyLeases(rows, ids, { self: SESSION, ttlMs: LEASE_TTL });
+};
+/** Delete the lease files of sessions that no longer hold a tab. */
+const dropLeases = (rows) => rows.forEach((l) => fs.rmSync(leaseFile(l.key), { force: true }));
+const describeHolder = (l) => `${l.key} (used ${idleLabel(l.idleMs)} ago)`;
+
 const pageByTarget = async (context, targetId) => {
   for (const p of context.pages()) {
     if (p.isClosed()) continue;
@@ -833,7 +993,8 @@ const pageByTarget = async (context, targetId) => {
 /** Open this session's tab and label it, so you can see who owns what. */
 const claimPage = async (context) => {
   const page = await context.newPage();
-  writeLease(SESSION, { targetId: await targetIdOf(context, page), claimedAt: new Date().toISOString() });
+  const now = new Date().toISOString();
+  writeLease(SESSION, { targetId: await targetIdOf(context, page), claimedAt: now, usedAt: now });
   await page
     .evaluate((s) => {
       document.title = `effigy · ${s} · idle`;
@@ -862,7 +1023,11 @@ const pickPage = async (context) => {
   const lease = readLease();
   if (lease) {
     const p = await pageByTarget(context, lease.targetId);
-    if (p) return p;
+    if (p) {
+      // Last use is what separates a session mid-task from one that ended.
+      writeLease(SESSION, { ...lease, usedAt: new Date().toISOString() });
+      return p;
+    }
   }
   return claimPage(context);
 };
@@ -875,13 +1040,22 @@ const commands = {
     const state = readState();
     // Shared profiles are shared: taking the window down takes every other
     // session's tab with it, so say so rather than doing it silently.
-    const others = allLeases().filter((l) => l.key !== SESSION);
-    if (others.length && !has("force"))
+    // Only a session with an open, recently used tab counts. Leases left by
+    // sessions that ended are dropped here, not obeyed.
+    const judged = await judgedLeases();
+    const holders = judged.filter((l) => l.state === "live");
+    const stale = judged.filter((l) => l.state === "gone" || l.state === "abandoned");
+    if (holders.length && !has("force"))
       die(
-        `effigy: ${others.length} other session(s) hold tabs on "${PROFILE}" (${others.map((l) => l.key).join(", ")}).\n` +
-          `        \`effigy release\` gives up just your tab. \`effigy down --force\` closes the window on everyone.`,
+        `effigy: ${holders.length} other session(s) have open tabs on "${PROFILE}": ${holders.map(describeHolder).join(", ")}.\n` +
+          `        \`effigy release\` gives up just your tab. \`effigy down --force\` closes the window on everyone.` +
+          (stale.length ? `\n        (${stale.length} stale lease(s) from ended sessions are not counted.)` : ""),
       );
-    if (!state) return console.log(`down: nothing running for "${PROFILE}"`);
+    if (stale.length) console.log(`down: dropped ${stale.length} stale lease(s): ${stale.map((l) => `${l.key} [${l.state === "gone" ? "tab gone" : `idle ${idleLabel(l.idleMs)}`}]`).join(", ")}`);
+    if (!state) {
+      fs.rmSync(paths.leases, { recursive: true, force: true });
+      return console.log(`down: nothing running for "${PROFILE}"${await alsoUp("\n      ")}`);
+    }
     try {
       process.kill(state.pid, "SIGTERM");
     } catch {
@@ -902,7 +1076,7 @@ const commands = {
   /**
    * Hand the profile to the human: stop the automated window and reopen the
    * same profile as a plain browser process. No --remote-debugging-port, no
-   * Playwright, no flags beyond --user-data-dir, so nothing is attached and the
+   * Playwright, no automation flags, so nothing is attached and the
    * page sees an ordinary browser (navigator.webdriver === false). effigy cannot
    * drive this window; quit it, then `effigy up` to take the profile back.
    */
@@ -913,17 +1087,11 @@ const commands = {
       const { info, hung } = await probe(state);
       if (hung) die(hungMessage(state));
       if (info) {
-        // Only sessions whose tab still exists count; "tab gone" leases are
-        // bookkeeping, not someone mid-task.
-        const others = allLeases().filter((l) => l.key !== SESSION);
-        let live = [];
-        if (others.length)
-          await withContext(async (context) => {
-            for (const l of others) if (await pageByTarget(context, l.targetId)) live.push(l.key);
-          });
+        // Same rule as `down`: only an open, recently used tab is someone mid-task.
+        const live = (await judgedLeases()).filter((l) => l.state === "live");
         if (live.length && !has("force"))
           die(
-            `effigy: ${live.length} other session(s) have open tabs on "${PROFILE}" (${live.join(", ")}).\n` +
+            `effigy: ${live.length} other session(s) have open tabs on "${PROFILE}": ${live.map(describeHolder).join(", ")}.\n` +
               `        Wait for them, or \`effigy hand --force\` to close the automated window on everyone.`,
           );
         try {
@@ -951,7 +1119,9 @@ const commands = {
     // moment to release it after SIGTERM.
     for (let i = 0; i < 40 && fs.existsSync(path.join(paths.profile, "SingletonLock")); i++) await sleep(150);
 
-    const child = spawn(exe, [`--user-data-dir=${paths.profile}`, ...(url ? [url] : [])], {
+    // A clone needs the same cookie-key switch here as under `up`, or this plain
+    // launch deletes every session the profile holds (lib/clone-key.mjs).
+    const child = spawn(exe, [`--user-data-dir=${paths.profile}`, ...(marker ? [HAND_DISABLE_SWITCH] : []), ...(url ? [url] : [])], {
       detached: true,
       stdio: "ignore",
     });
@@ -967,13 +1137,14 @@ const commands = {
     const hand = readHand();
     if (hand) return console.log(`status: in your hands (plain browser pid ${hand.pid}, no automation). Quit it, then \`effigy up\`.`);
     const state = readState();
-    if (!state) return console.log(`status: down (profile=${PROFILE})`);
+    if (!state) return console.log(`status: down (profile=${PROFILE})${await alsoUp()}`);
     const { info, hung } = await probe(state);
     if (hung) return console.log(`status: unresponsive (pid ${state.pid} alive, port ${state.port} silent)`);
     if (!info) {
       clearState();
-      return console.log(`status: down — stale state cleared (pid ${state.pid} exited)`);
+      return console.log(`status: down — stale state cleared (pid ${state.pid} exited)${await alsoUp()}`);
     }
+    const marker = readCloneMarker(paths.profile);
     console.log(
       [
         `status: up`,
@@ -983,19 +1154,19 @@ const commands = {
         `pid:      ${state.pid}`,
         `since:    ${state.startedAt}`,
         `rabby:    ${state.rabby ?? (state.cloned ? "from the cloned profile" : "not loaded")}`,
-        ...(() => {
-          try {
-            const m = JSON.parse(fs.readFileSync(path.join(paths.profile, ".effigy-clone.json"), "utf8"));
-            const days = Math.floor((Date.now() - new Date(m.at).getTime()) / 86_400_000);
-            return [`clone:    from Chrome "${m.from}", ${days}d old${days >= 14 ? " — sessions may have aged out; `effigy clone --force` to re-take" : ""}`];
-          } catch {
-            return [];
-          }
-        })(),
+        ...(marker
+          ? [
+              `clone:    from ${BROWSERS[marker.browser || "chrome"]?.label ?? "Chrome"} "${marker.from}", ${daysSince(marker.at) ?? "?"}d old` +
+                (marker.carried?.judged ? `, ${marker.carried.live} cookies live after first boot (${marker.carried.expected} unexpired copied)` : ""),
+            ]
+          : []),
         `session:  ${SESSION}${readLease() ? " (holds a tab)" : " (no tab yet)"}`,
+        ...[carryWarning(marker), cloneAgeNote(marker)].filter(Boolean),
       ].join("\n"),
     );
     await commands.tabs();
+    const others = await alsoUp("");
+    if (others) console.log(others);
   },
 
   async tabs() {
@@ -1041,18 +1212,112 @@ const commands = {
   },
 
   async leases() {
-    const rows = allLeases();
-    if (!rows.length) return console.log(`leases: none on profile "${PROFILE}"`);
-    await withContext(async (context) => {
-      const out = [];
-      for (const l of rows) {
-        const page = await pageByTarget(context, l.targetId);
-        out.push(
-          `  ${l.key}${l.key === SESSION ? " (you)" : ""}  ${page ? await page.title().catch(() => "") : "— tab gone, will re-claim"} ${page ? "— " + page.url() : ""}`,
-        );
+    const judged = await judgedLeases();
+    if (!judged.length) return console.log(`leases: none on profile "${PROFILE}"${await alsoUp()}`);
+    const state = readState();
+    const windowUp = !!(state && (await probe(state)).info);
+    // --prune: forget sessions whose tab is gone, and close the tab of any that
+    // has sat unused past the TTL. A session that comes back simply re-claims.
+    if (has("prune")) {
+      const stale = judged.filter((l) => l.state === "gone" || l.state === "abandoned");
+      const abandoned = stale.filter((l) => l.state === "abandoned");
+      if (abandoned.length)
+        await withContext(async (context) => {
+          for (const l of abandoned) {
+            const page = await pageByTarget(context, l.targetId);
+            if (page && context.pages().length > 1) await page.close().catch(() => {});
+          }
+        });
+      dropLeases(stale);
+      console.log(`leases: pruned ${stale.length} on "${PROFILE}"${stale.length ? ` (${stale.map((l) => l.key).join(", ")})` : ""}`);
+      return;
+    }
+    const describe = async (context, l) => {
+      const who = `  ${l.key}${l.state === "self" ? " (you)" : ""}`;
+      const page = context && (await pageByTarget(context, l.targetId));
+      if (!page) return `${who}  [stale: tab gone]`;
+      const tag = l.state === "abandoned" ? `[stale: idle ${idleLabel(l.idleMs)}]` : `[used ${idleLabel(l.idleMs)} ago]`;
+      return `${who}  ${tag} ${await page.title().catch(() => "")} | ${page.url()}`;
+    };
+    const out = [];
+    if (windowUp)
+      await withContext(async (context) => {
+        for (const l of judged) out.push(await describe(context, l));
+      });
+    else for (const l of judged) out.push(await describe(null, l));
+    console.log(`leases on "${PROFILE}"${windowUp ? "" : " (window down)"}:\n` + out.join("\n"));
+    if (judged.some((l) => l.state === "gone" || l.state === "abandoned"))
+      console.log("stale leases do not block `effigy down`. Clear them: effigy leases --prune");
+  },
+
+  /**
+   * Does this page look signed in? Loads it in this session's tab and exits 2 when
+   * it does not, so a script (or an agent) can tell a stale clone from a bug
+   * before doing anything that depends on the session.
+   *   --expect-selector SEL   must be visible (something only a signed-in page has)
+   *   --reject-text T         must not appear in the page text (case-insensitive)
+   * With neither, it looks for a visible "Sign in" / "Log in" control and for a
+   * redirect onto a login path.
+   */
+  async check() {
+    const url = positional()[0];
+    if (!url) die('usage: effigy check <url> [--expect-selector SEL] [--reject-text "Sign in"]');
+    const expect = flag("expect-selector");
+    const reject = flag("reject-text");
+    const verdict = await withContext(async (context) => {
+      const page = await pickPage(context);
+      await page
+        .goto(url, { waitUntil: "networkidle", timeout: Number(flag("timeout", 30_000)) })
+        .catch(() => page.goto(url, { waitUntil: "load" }));
+      await page.waitForTimeout(1500); // headers of single-page apps settle after load
+      const problems = [];
+      if (expect) {
+        const seen = await page
+          .locator(expect)
+          .first()
+          .waitFor({ state: "visible", timeout: 5000 })
+          .then(() => true, () => false);
+        if (!seen) problems.push(`expected selector not visible: ${expect}`);
       }
-      console.log(`leases on "${PROFILE}":\n` + out.join("\n"));
+      if (reject) {
+        const body = await page.locator("body").innerText().catch(() => "");
+        if (body.toLowerCase().includes(reject.toLowerCase())) problems.push(`page text contains "${reject}"`);
+      }
+      if (!expect && !reject) {
+        const control = await page.evaluate(() => {
+          const words = /^(sign in|log in|login|sign up)$/i;
+          for (const el of document.querySelectorAll("a, button, [role=button], [role=link]")) {
+            const t = (el.innerText || "").trim();
+            if (!words.test(t)) continue;
+            const r = el.getBoundingClientRect();
+            if (r.width > 0 && r.height > 0) return t;
+          }
+          return null;
+        });
+        if (control) problems.push(`visible "${control}" control`);
+      }
+      const loginPath = /(^|[/.-])(login|signin|sign-in|sign_in|auth|sso)([/?.-]|$)/i;
+      const landed = new URL(page.url());
+      if (loginPath.test(landed.hostname + landed.pathname) && !loginPath.test(url)) problems.push(`redirected to ${landed.origin}${landed.pathname}`);
+      return { problems, landed: page.url() };
     });
+    if (!verdict.problems.length) return console.log(`check: signed in (no sign-in markers)\n${verdict.landed}`);
+    const marker = readCloneMarker(paths.profile);
+    console.log(
+      [
+        `check: looks signed out: ${verdict.problems.join("; ")}`,
+        verdict.landed,
+        ...(marker
+          ? [
+              `clone is ${daysSince(marker.at) ?? "?"}d old. If you are signed in to this site in ${BROWSERS[marker.browser || "chrome"]?.label ?? "Chrome"} itself, re-take it:`,
+              `  effigy down --profile ${PROFILE} && effigy clone --force --to ${PROFILE} && effigy up --profile ${PROFILE}`,
+              `If it is still signed out after that, the site binds its session to the original browser. Sign in here once:`,
+              `  effigy hand ${url} --profile ${PROFILE}`,
+            ]
+          : [`Sign in inside this profile once: effigy hand ${url} --profile ${PROFILE}`]),
+      ].join("\n"),
+    );
+    process.exitCode = 2;
   },
 
   async goto() {
@@ -1226,7 +1491,11 @@ const commands = {
         return null;
       }
     })();
-    if (liveState) die(`effigy: profile "${to}" has a window open. \`effigy down --profile ${to}\` first.`);
+    // A state file whose daemon and port are both dead is left over from a crash,
+    // not a window; refusing on it would make the clone impossible to refresh.
+    if (liveState && ((await cdpAlive(liveState.port)) || pidAlive(liveState.pid)))
+      die(`effigy: profile "${to}" has a window open. \`effigy down --profile ${to}\` first.`);
+    if (liveState) fs.rmSync(path.join(ROOT, "state", `${to}.json`), { force: true });
     if (fs.existsSync(dst) && !has("force"))
       die(`effigy: "${to}" already exists. Re-take the snapshot with: effigy clone --to ${to} --force`);
 
@@ -1265,22 +1534,25 @@ const commands = {
     } catch {
       /* optional */
     }
-    fs.writeFileSync(
-      path.join(dstRoot, ".effigy-clone.json"),
-      JSON.stringify({ from, at: new Date().toISOString(), browser: browserName, sourceRoot: SRC_ROOT }, null, 2),
-    );
+    // Counted from the copy, so the first boot can tell whether the browser kept them.
+    const cookies =
+      (await cookieRowCounts(path.join(dst, "Cookies"))) ?? (await cookieRowCounts(path.join(dst, "Network", "Cookies")));
+    writeCloneMarker(dstRoot, { from, at: new Date().toISOString(), browser: browserName, sourceRoot: SRC_ROOT, ...(cookies ? { cookies } : {}) });
 
     console.log(
       [
         `cloned: ${browser.label} "${from}" -> effigy profile "${to}"  (${files} files, ${mb(dirSize(dstRoot))})`,
-        `        carried: cookies, localStorage, IndexedDB, service workers, installed extensions`,
+        `        copied: cookies${cookies ? ` (${cookies.rows} rows, ${cookies.expected} unexpired)` : ""}, localStorage, IndexedDB, service workers, installed extensions`,
         `        left behind: saved passwords, autofill/cards, history, caches`,
         ``,
         `This is a second copy of your logged-in state at rest: ${dstRoot}`,
         `Wipe it any time with: rm -rf ${dstRoot}`,
         ``,
         `next: effigy up --profile ${to}        (uses the real ${browser.label} binary automatically — required to decrypt the cookies)`,
-        `      effigy cookies --profile ${to}   (counts only, never values — proves the sessions came across)`,
+        `      effigy cookies --profile ${to}   (counts only, never values)`,
+        `      effigy check <url> --profile ${to}   (exits 2 if a site you expect to be signed in to is not)`,
+        ``,
+        `Copied is not yet kept: the first \`up\` reports how many cookies the browser accepted.`,
       ].join("\n"),
     );
   },
@@ -1294,15 +1566,25 @@ const commands = {
       const all = await context.cookies();
       const host = flag("host");
       const rows = new Map();
+      let shown = 0;
       for (const c of all) {
         const d = c.domain.replace(/^\./, "");
         if (host && !d.includes(host)) continue;
-        rows.set(d, (rows.get(d) ?? 0) + 1);
+        shown++;
+        const r = rows.get(d) ?? { n: 0, session: 0 };
+        r.n++;
+        if (!(c.expires > 0)) r.session++; // no expiry: gone when the browser quits
+        rows.set(d, r);
       }
-      const sorted = [...rows.entries()].sort((a, b) => b[1] - a[1]).slice(0, Number(flag("n", 25)));
+      const sorted = [...rows.entries()].sort((a, b) => b[1].n - a[1].n).slice(0, Number(flag("n", 25)));
+      const carried = readCloneMarker(paths.profile)?.carried;
       console.log(
-        `cookies on "${PROFILE}": ${all.length} total across ${rows.size} domains${host ? ` (filtered: ${host})` : ""}\n` +
-          sorted.map(([d, n]) => `  ${String(n).padStart(4)}  ${d}`).join("\n"),
+        `cookies on "${PROFILE}": ${shown} across ${rows.size} domains${host ? ` matching "${host}" (${all.length} in the profile)` : ""}\n` +
+          (carried?.judged
+            ? `clone: ${carried.live} cookies live after the first boot, ${carried.expected} unexpired were copied${carried.ok ? "" : " (sessions LOST, see `effigy status`)"}\n`
+            : "") +
+          sorted.map(([d, r]) => `  ${String(r.n).padStart(4)}  ${d}${r.session ? `  (${r.session} session-only)` : ""}`).join("\n") +
+          `\nA count is not a login: a site can hold cookies and still be signed out. Test one with \`effigy check <url>\`.`,
       );
     });
   },
@@ -1397,7 +1679,10 @@ const HELP = `effigy — headed browser that remembers who you are
 
   up [--port N] [--channel chrome] [--no-rabby] [--window-size W,H] [--ephemeral]
   setup                  one-time wallet/login bootstrap, with checklist
-  status | tabs | leases | down [--force]
+  status | tabs | leases [--prune] | down [--force]
+  check <url> [--expect-selector SEL] [--reject-text T]   exit 2 if the page looks signed out
+  clone [--from PROFILE] [--to NAME] [--browser chrome|brave|edge] [--force]
+  cookies [--host H] [--n 25]   counts by domain, never values
   hand [url] [--force]   stop automation, reopen this profile as plain Chrome for you
   claim | release        take / give back this session's tab (lazy — rarely needed)
   goto <url> [--new] [--wait-for SEL]

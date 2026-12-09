@@ -27,7 +27,9 @@ effigy console --n 20
 (cookies, localStorage, IndexedDB, service workers, installed extensions) into an
 effigy profile. Verified: 3642 cookies across 741 domains, `github.com` reporting the
 signed-in account, a Phala dashboard rendering a logged-in workspace. Your daily
-Chrome is never driven and never locked.
+Chrome is never driven and never locked. The first `up` after a clone reports how many
+cookies the browser kept, and `effigy check <url>` tells you whether a given site is
+still signed in.
 
 **Several agent sessions can share the window.** Each session leases its own tab,
 keyed on `CLAUDE_CODE_SESSION_ID`, so parallel agents work in one logged-in window
@@ -108,6 +110,7 @@ asked for without touching it.
 effigy clone [--browser chrome|brave|edge] [--from Default] [--to real] [--force]
 effigy up --profile real
 effigy cookies --profile real          # counts by domain, never values
+effigy check https://github.com/settings/profile --profile real   # exits 2 if signed out
 ```
 
 `--browser` defaults to Chrome, or to the single other supported browser present when
@@ -120,11 +123,54 @@ numbers (`Web Data`), history, and every cache. A logged-in browser needs none o
 them, since the cookies already carry the sessions, so the clone does not put your
 password store in a second place on disk.
 
-It is a **snapshot**, ~2GB, at `~/.effigy/profiles/real`. Sessions in it age out
-like any others; `effigy clone --force` re-takes it, and `effigy status` tells you
-how old it is. Delete it any time: `rm -rf ~/.effigy/profiles/real`.
+It is a **snapshot**, a few GB, at `~/.effigy/profiles/real`. Sessions in it age out
+like any others; `effigy clone --force` re-takes it. `effigy status` tells you how old
+it is, and `up` and `status` both say so once it passes 7 days
+(`EFFIGY_CLONE_STALE_DAYS`). Delete it any time: `rm -rf ~/.effigy/profiles/real`.
 
-### Two Playwright defaults that break a clone
+**Copied is not the same as kept.** `clone` records how many unexpired cookies it
+copied. The first `up` asks the browser how many it accepted and prints the answer
+(`sessions: kept. 4517 cookies live after the first boot`). If the browser discarded
+them, `up`, `status` and `cookies` all carry a warning from then on. A cookie count
+alone never proves a login, so test the site you care about:
+
+```
+effigy check <url> [--expect-selector SEL] [--reject-text "Sign in"]
+```
+
+It loads the page in your tab and exits 2 when the page looks signed out: the selector
+you expected is not visible, the text you rejected is present, or (with neither flag) a
+visible "Sign in" / "Log in" control or a redirect onto a login path.
+
+### Cookies that do not survive a clone
+
+Chrome 158 added `KeychainKeyProviderUserDataDirProtection`. With it on, cookies
+encrypted in one user-data-dir do not decrypt in another, even under the same binary
+and the same Keychain item, and Chrome deletes what it cannot decrypt. A clone is a
+copy into another user-data-dir, so every clone came up signed out of everything:
+4910 cookie rows copied, 0 left after the first launch (measured on 158.0.8127.109).
+
+effigy launches cloned profiles with that feature disabled, under `up` and under
+`hand` alike. It applies only to effigy's own profile directories; your daily Chrome
+keeps the protection. What you give up is what the clone already gave up on purpose:
+a copy of your sessions that decrypts outside the original profile directory.
+
+Chrome honours only the last `--disable-features` switch, and Playwright passes its
+own. The daemon strips Playwright's and passes one merged list
+(`lib/clone-key.mjs`); `npm test` fails if a Playwright upgrade changes that list.
+`npm run test:clone` boots a copied cookie DB on your real Chrome and fails if the
+cookies are discarded, which is the test to run after a Chrome update.
+
+Two things still do not carry, by design of the site and not of the copy:
+
+- **Sessions bound to the original device or browser** (device-bound session
+  credentials, or a server-side check on a fresh device). The cookies arrive and the
+  site still asks you to sign in. `effigy check` tells you; sign in once inside the
+  effigy profile with `effigy hand <url>`.
+- **A sign-in you did with `effigy hand`** lives only in the effigy profile.
+  `effigy clone --force` replaces the whole profile and takes that sign-in with it.
+
+### Playwright defaults that break a clone
 
 Playwright's defaults assume a throwaway browser. Two of them wipe a cloned profile.
 Both are stripped via `ignoreDefaultArgs`; if you fork this launch code, keep them
@@ -181,12 +227,13 @@ one mangled argument. Use the env var or spell the flag out.)
 | | |
 |---|---|
 | `clone [--browser chrome\|brave\|edge] [--from Default] [--to real] [--force]` | snapshot a real browser profile's sessions |
-| `cookies [--host X] [--n 25]` | cookie counts by domain, never values |
-| `leases` / `claim` / `release` | who owns which tab; take one; give it back |
+| `cookies [--host X] [--n 25]` | cookie counts by domain, never values; marks session-only cookies and repeats the clone's first-boot result |
+| `check <url> [--expect-selector SEL] [--reject-text T]` | load a page and exit 2 if it looks signed out |
+| `leases [--prune]` / `claim` / `release` | who owns which tab and how recently they used it; drop stale leases; take a tab; give it back |
 | `up [--port N] [--channel chrome] [--no-rabby] [--window-size W,H] [--ephemeral]` | boot the daemon |
 | `setup` | `up` + the one-time checklist |
-| `status` / `tabs` / `down` | inspect / list tabs / stop |
-| `hand [url] [--force]` | stop the automated window and reopen the same profile as a plain browser you drive yourself: no debugging port, no Playwright, no flags but `--user-data-dir`, so `navigator.webdriver` is false. effigy cannot drive it; quit it, then `up` to take the profile back |
+| `status` / `tabs` / `down` | inspect / list tabs / stop. When the profile you asked about is down, `status` and `leases` name any other profile that is up |
+| `hand [url] [--force]` | stop the automated window and reopen the same profile as a plain browser you drive yourself: no debugging port, no Playwright, no automation flags, so `navigator.webdriver` is false. effigy cannot drive it; quit it, then `up` to take the profile back |
 | `goto <url> [--new] [--wait-for SEL]` | navigate (current tab, or a new one) |
 | `shot <out.png> [--full]` | screenshot |
 | `text [--selector SEL]` | visible text; cheaper than a screenshot for assertions |
@@ -206,7 +253,12 @@ Global flags go after the command (`effigy goto URL --profile real`): `--profile
 Every command resolves to *this session's* tab, claimed on first use and re-claimed if
 it was closed. Leases key on the CDP targetId, so they survive navigation and tab
 reordering. `effigy tabs` marks each tab with its owner; `effigy down` refuses when
-another session still holds a tab (`--force` overrides). Ports are allocated, not
+another session has an open tab it used in the last 24 hours (`--force` overrides).
+Nothing runs when a session ends, so its lease file stays behind. Those are judged
+by evidence and do not block: a lease whose tab is gone, or whose tab has sat unused
+past the TTL (`EFFIGY_LEASE_TTL_HOURS`), is stale. `down` drops stale leases as it
+goes, `effigy leases` labels them, and `effigy leases --prune` clears them (closing an
+abandoned tab). A restarted window starts with no leases. Ports are allocated, not
 assigned, so N profiles across N sessions never coordinate on a number, and two
 sessions racing `up` on the same profile end up sharing one window rather than one
 crashing on Chrome's profile lock.
@@ -222,20 +274,25 @@ through a wallet popup with no client connected.
 ## Tests
 
 ```
-npm test               # unit tests: native framing, assist queue, extension activation
+npm test               # unit tests: native framing, assist queue, extension activation, lease judging, clone switches
+npm run test:clone     # boots a copy of your Chrome cookie DB and fails if Chrome discards the cookies
 npm run test:browser   # assist page commands against a local fixture (headless)
 npm run test:native    # extension -> Native Messaging -> socket -> CLI, isolated profile
 npm run test:dialogs   # click --accept-dialogs through the real CLI on an --ephemeral profile
 ```
 
 The browser-based tests open their own throwaway profiles and never touch a cloned or
-signed-in one. `test:native` and `test:dialogs` show a window for a few seconds.
+signed-in one. `test:native`, `test:dialogs` and `test:clone` show a window for a few
+seconds. `test:clone` is the exception to "never touch": it copies your Chrome
+`Default` cookie DB into a temporary effigy profile, counts rows, and deletes the copy.
 
 ## Where things live
 
 ```
 ~/.effigy/profiles/<name>     the user-data-dir: logins, wallet, extensions.  Never commit.
 ~/.effigy/state/<name>.json   pid, port, profile dir (deleted when the window closes)
+~/.effigy/state/<name>.leases/  one file per session: its tab's target id, when it claimed it, when it last used it
+~/.effigy/profiles/<name>/.effigy-clone.json   clone marker: source browser and profile, when, cookies copied, cookies kept on first boot
 ~/.effigy/logs/<name>/        daemon.log, console.jsonl, net.jsonl
 ~/.effigy/extensions/         Rabby, copied out of the real Chrome profile
 ```
@@ -244,6 +301,16 @@ signed-in one. `test:native` and `test:dialogs` show a window for a few seconds.
 
 **"no daemon for profile X"**: run `effigy up`. If you closed the window, the daemon
 exits and clears its own state; that message is the expected next step, not an error.
+
+**Everything is signed out in a cloned profile**: run `effigy status`. A warning that
+the clone lost its sessions on first boot means the browser discarded the copied
+cookies; see "Cookies that do not survive a clone". An old clone with no warning has
+aged out: `effigy down`, `effigy clone --force`, `effigy up`. One site signed out and
+the rest fine means that site binds its session to the original browser:
+`effigy hand <url>` and sign in there once.
+
+**"down" says another session has an open tab**: it names the session and when it last
+used the tab. Stale leases are never the reason; `effigy leases` shows which are which.
 
 **"daemon exited immediately"**: the last lines of `daemon.log` are printed with it. The
 usual cause is a profile already in use by another Chromium.

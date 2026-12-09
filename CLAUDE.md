@@ -6,7 +6,8 @@ You drive it from the shell; it is not an MCP server and has no tool schema.
 ## Driving it
 
 ```
-effigy status                 # is a window up, whose tabs, how old the clone is
+effigy status                 # is a window up, whose tabs, how old the clone is, did its cookies survive
+effigy check <url>            # exits 2 if the page looks signed out; run before trusting a session
 effigy up --profile real      # boot (idempotent — safe if another session did it)
 effigy goto <url> [--wait-for SEL]
 effigy text | head -40        # cheaper than a screenshot for assertions
@@ -21,8 +22,9 @@ login. Uncloned profiles are strangers and will show you sign-in pages.
 
 1. **Never `effigy down --force` on a shared profile.** Other agent sessions have tabs
    in that window; `--force` closes it on all of them. `effigy release` gives back
-   only your tab. Plain `down` already refuses when others hold leases — do not
-   route around it.
+   only your tab. Plain `down` refuses only for a session with an open tab used in
+   the last 24h, and names it; stale leases from ended sessions never block it. If
+   it refuses, someone is there. Do not route around it.
 2. **Never interact with `chrome-extension://` pages.** The tool refuses clicks and
    typing there; do not look for a way around it. The human signs wallet popups.
    Reading them (`shot --tab N`, `text --tab N`) is fine and often the useful move:
@@ -37,16 +39,26 @@ login. Uncloned profiles are strangers and will show you sign-in pages.
    `navigator.webdriver === true` even without `--enable-automation`. Run
    `effigy hand <url>` and let the human do that part in the plain window; do not try
    to make the automated window look unautomated. `effigy up` refuses until they quit it.
-6. If a page shows logged-out, check `effigy status` for the clone's age before
-   assuming a bug — a stale snapshot looks exactly like a broken tool.
+6. If a page shows logged-out, check `effigy status` before assuming a bug: it reports
+   the clone's age and whether the browser kept the cloned cookies on first boot. A
+   stale snapshot and a discarded one both look exactly like a broken tool. One site
+   signed out while others are fine is that site binding its session to the original
+   browser: `effigy hand <url>` and let the human sign in once.
 
 ## Working on effigy itself
 
 The daemon re-execs this file as `__daemon`; clients are short-lived CDP connections
 (`connectOverCDP`, then `browser.close()` detaches without killing the window).
 
-Three landmines, all found the hard way — keep the `ignoreDefaultArgs` list intact:
+Four landmines, all found the hard way — keep the `ignoreDefaultArgs` list intact:
 
+- Chrome 158's `KeychainKeyProviderUserDataDirProtection` makes cookies undecryptable
+  outside the user-data-dir that wrote them, and Chrome deletes what it cannot
+  decrypt: a clone went from 4910 cookies to 0 on first launch. Clones launch with
+  the feature disabled, from `up` and from `hand` both (one launch without it wipes
+  the profile). Chrome honours only the last `--disable-features`, so Playwright's
+  own switch is stripped and one merged list is passed. All of it lives in
+  `lib/clone-key.mjs`.
 - `--use-mock-keychain` (Playwright default) makes Chrome fail to decrypt macOS
   cookies, and its response is to **delete them**. A cloned profile launched with it
   loses every session on first run, silently. Stripped for clones only.
@@ -76,5 +88,7 @@ not on an index into `context.pages()` — indices reorder as other sessions ope
 Lease files are one-per-session so concurrent writers never touch the same file.
 
 Verify changes against a live window, not by reading: boot, run a command of each
-kind, check `effigy cookies` still returns thousands (8 means the keychain flag
-regressed), and take the daemon down.
+kind, check `effigy cookies` still returns thousands (a handful means a keychain or
+cookie-key flag regressed), and take the daemon down. `npm run test:clone` does the
+cookie half on a throwaway copy and is the first thing to run after a Chrome or
+Playwright update.
